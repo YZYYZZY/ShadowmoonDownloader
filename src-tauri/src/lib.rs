@@ -1,0 +1,819 @@
+/* Shadowmoon Downloader · Rust 后端
+ * 多连接分片下载 + 断点续传。
+ *
+ * 思路：HEAD 式探测拿到总大小后，把文件切成固定大小的分片（默认 4 MiB），
+ * 每个工作线程独立发 `Range` 请求、独立 seek 写盘，谁空谁取下一片。
+ * 已完成的分片索引写进 `<文件>.smdl`，重开时只补没下完的部分。
+ */
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, State, Window};
+
+const EVT: &str = "dl:progress";
+const CHUNK: u64 = 4 * 1024 * 1024;
+/// 单个连接最多用几个线程（再多对普通服务器是骚扰）
+const MAX_CONNS: u32 = 16;
+
+/* ================= 窗口控制 ================= */
+
+#[tauri::command]
+fn win_minimize(window: Window) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn win_toggle_maximize(window: Window) -> Result<bool, String> {
+    let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn win_close(window: Window) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+/* ================= 共享偏好 ================= */
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Prefs {
+    theme: String,
+    locale: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: "dark".into(), locale: "zh".into() }
+    }
+}
+
+fn prefs_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("Shadowmoon").join("prefs.json")
+}
+
+#[tauri::command]
+fn prefs_get() -> Option<Prefs> {
+    let text = fs::read_to_string(prefs_path()).ok()?;
+    serde_json::from_str::<Prefs>(text.trim_start_matches('\u{feff}')).ok()
+}
+
+#[tauri::command]
+fn prefs_set(prefs: Prefs) -> Result<(), String> {
+    let normalized = Prefs {
+        theme: match prefs.theme.as_str() {
+            "light" | "system" => prefs.theme.clone(),
+            _ => "dark".into(),
+        },
+        locale: if prefs.locale == "en" { "en".into() } else { "zh".into() },
+    };
+    let path = prefs_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+/* ================= 探测 ================= */
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(30))
+        .user_agent("Shadowmoon/0.1 (+downloader)")
+        .build()
+}
+
+/// `bytes 0-0/1234567` → 1234567
+fn total_of_content_range(header: &str) -> Option<u64> {
+    let total = header.rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse().ok()
+}
+
+/// 从 Content-Disposition 或 URL 末段取文件名。
+fn pick_name(url: &str, disposition: Option<&str>) -> String {
+    if let Some(cd) = disposition {
+        let lower = cd.to_ascii_lowercase();
+        // filename*=UTF-8''name 优先
+        if let Some(i) = lower.find("filename*=") {
+            let rest = &cd[i + 10..];
+            if let Some(v) = rest.split("''").nth(1) {
+                let v = v.split(';').next().unwrap_or("").trim().trim_matches('"');
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    return sanitize_name(&decoded);
+                }
+            }
+        }
+        if let Some(i) = lower.find("filename=") {
+            let v = cd[i + 9..].split(';').next().unwrap_or("").trim().trim_matches('"');
+            if !v.is_empty() {
+                return sanitize_name(v);
+            }
+        }
+    }
+
+    let last = url_basename(url).unwrap_or("download.bin");
+    let decoded = percent_decode(last);
+    let name = sanitize_name(&decoded);
+    if name.is_empty() {
+        "download.bin".into()
+    } else {
+        name
+    }
+}
+
+/// URL 里最后一段路径（不含域名）。`https://a.com/` → None。
+fn url_basename(url: &str) -> Option<&str> {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let path = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    let (_host, rest) = path.split_once('/')?;
+    rest.rsplit('/').find(|s| !s.is_empty())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 去掉路径分隔符与控制字符，避免被文件名带出目录。
+fn sanitize_name(name: &str) -> String {
+    name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+        .trim()
+        .trim_matches('.')
+        .to_string()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Probe {
+    name: String,
+    size: u64,
+    ranges: bool,
+    url: String,
+}
+
+fn probe_url(url: &str) -> Result<Probe, String> {
+    let resp = agent()
+        .get(url)
+        .set("Range", "bytes=0-0")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("服务器返回 {code}"),
+            other => format!("请求失败：{other}"),
+        })?;
+    let status = resp.status();
+    let cd = resp.header("Content-Disposition").map(|s| s.to_string());
+    let final_url = resp.get_url().to_string();
+
+    let (size, ranges) = if status == 206 {
+        let total = resp
+            .header("Content-Range")
+            .and_then(total_of_content_range)
+            .ok_or_else(|| "服务器没有返回文件大小".to_string())?;
+        (total, true)
+    } else {
+        let len = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        (len, false)
+    };
+
+    Ok(Probe {
+        name: pick_name(&final_url, cd.as_deref()),
+        size,
+        ranges,
+        url: final_url,
+    })
+}
+
+#[tauri::command]
+fn dl_probe(url: String) -> Result<Probe, String> {
+    let url = url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("只支持 http / https 链接".into());
+    }
+    probe_url(&url)
+}
+
+/// 默认落盘目录：`%USERPROFILE%\Downloads\Shadowmoon`
+fn downloads_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Downloads").join("Shadowmoon")
+}
+
+#[tauri::command]
+fn default_dir() -> String {
+    downloads_dir().to_string_lossy().to_string()
+}
+
+/* ================= 任务控制 ================= */
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    id: String,
+    done: u64,
+    total: u64,
+    /// 字节/秒；暂停或结束时为 0
+    speed: u64,
+    conns: u32,
+    status: String,
+    message: String,
+}
+
+struct Ctl {
+    pause: AtomicBool,
+    cancel: AtomicBool,
+    done: AtomicU64,
+    total: AtomicU64,
+    conns: AtomicU64,
+    chunks_done: Mutex<Vec<u32>>,
+    /// (上次上报时间, 上次上报的字节数)
+    tick: Mutex<(Instant, u64)>,
+}
+
+impl Default for Ctl {
+    fn default() -> Self {
+        Self {
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            conns: AtomicU64::new(1),
+            chunks_done: Mutex::new(Vec::new()),
+            tick: Mutex::new((Instant::now() - Duration::from_secs(5), 0)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DlState {
+    tasks: Mutex<HashMap<String, Arc<Ctl>>>,
+}
+
+fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
+    let done = ctl.done.load(Ordering::Relaxed);
+    let total = ctl.total.load(Ordering::Relaxed);
+    let conns = ctl.conns.load(Ordering::Relaxed) as u32;
+
+    // 下载中按 150ms 节流；状态变化（暂停/完成/失败）必须立刻上报
+    let mut speed = 0u64;
+    if let Ok(mut guard) = ctl.tick.lock() {
+        let now = Instant::now();
+        let (last, last_done) = *guard;
+        let dt = now.duration_since(last).as_secs_f64();
+        if status == "running" && dt < 0.15 {
+            return;
+        }
+        speed = if dt > 0.0 {
+            (done.saturating_sub(last_done) as f64 / dt) as u64
+        } else {
+            0
+        };
+        *guard = (now, done);
+    }
+
+    let _ = app.emit(
+        EVT,
+        Progress {
+            id: id.to_string(),
+            done,
+            total,
+            speed,
+            conns,
+            status: status.to_string(),
+            message: message.to_string(),
+        },
+    );
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Meta {
+    url: String,
+    total: u64,
+    chunk: u64,
+    done: Vec<u32>,
+}
+
+fn meta_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_os_string();
+    p.push(".smdl");
+    PathBuf::from(p)
+}
+
+fn load_meta(dest: &Path, url: &str) -> Option<Meta> {
+    let text = fs::read_to_string(meta_path(dest)).ok()?;
+    let meta: Meta = serde_json::from_str(&text).ok()?;
+    if meta.url == url && meta.chunk == CHUNK {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn save_meta(dest: &Path, url: &str, total: u64, done: &[u32]) {
+    let meta = Meta { url: url.to_string(), total, chunk: CHUNK, done: done.to_vec() };
+    if let Ok(text) = serde_json::to_string(&meta) {
+        let _ = fs::write(meta_path(dest), text);
+    }
+}
+
+/// 目标重名时加 (2)(3)…
+fn unique_file(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = path.extension().map(|s| s.to_string_lossy().to_string());
+    for i in 2..9999 {
+        let name = match &ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let p = path.with_file_name(name);
+        if !p.exists() {
+            return p;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn range_of(index: u32, chunk: u64, total: u64) -> (u64, u64) {
+    let start = index as u64 * chunk;
+    let end = (start + chunk).min(total) - 1;
+    (start, end)
+}
+
+fn chunk_count(total: u64, chunk: u64) -> u32 {
+    if total == 0 {
+        return 1;
+    }
+    ((total + chunk - 1) / chunk).min(u32::MAX as u64) as u32
+}
+
+/* ================= 下载 ================= */
+
+#[allow(clippy::too_many_arguments)]
+fn run_task(
+    app: AppHandle,
+    ctl: Arc<Ctl>,
+    id: String,
+    url: String,
+    dest: PathBuf,
+    total: u64,
+    ranges: bool,
+    conns: u32,
+) {
+    ctl.total.store(total, Ordering::Relaxed);
+    let chunks = chunk_count(total, CHUNK);
+
+    // 续传：读回已完成分片
+    let mut done_list: Vec<u32> = Vec::new();
+    let mut already = 0u64;
+    if let Some(meta) = load_meta(&dest, &url) {
+        for &i in &meta.done {
+            if i < chunks {
+                let (s, e) = range_of(i, CHUNK, total);
+                already += e - s + 1;
+                done_list.push(i);
+            }
+        }
+    }
+    done_list.sort_unstable();
+    ctl.done.store(already, Ordering::Relaxed);
+    if let Ok(mut g) = ctl.chunks_done.lock() {
+        *g = done_list.clone();
+    }
+
+    // 预分配文件（失败不影响下载，只是少一层优化）
+    match OpenOptions::new().create(true).write(true).open(&dest) {
+        Ok(f) => {
+            if total > 0 {
+                let _ = f.set_len(total);
+            }
+        }
+        Err(e) => {
+            emit(&ctl, &app, &id, "failed", &format!("无法创建文件：{e}"));
+            return;
+        }
+    }
+
+    emit(&ctl, &app, &id, "running", "");
+
+    if !ranges {
+        // 服务器不支持 Range：单连接顺序写
+        ctl.conns.store(1, Ordering::Relaxed);
+        let result = stream_whole(&app, &ctl, &id, &url, &dest, total);
+        if let Err(e) = result {
+            if ctl.cancel.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&dest);
+                let _ = fs::remove_file(meta_path(&dest));
+                emit(&ctl, &app, &id, "canceled", "");
+            } else if ctl.pause.load(Ordering::Relaxed) {
+                // 单连接模式没有分片元数据，暂停后只能从头再下
+                emit(&ctl, &app, &id, "paused", "");
+            } else {
+                emit(&ctl, &app, &id, "failed", &e);
+            }
+            return;
+        }
+        let _ = fs::remove_file(meta_path(&dest));
+        emit(&ctl, &app, &id, "done", "");
+        return;
+    }
+
+    let workers = conns.clamp(1, MAX_CONNS).min(chunks.max(1));
+    ctl.conns.store(workers as u64, Ordering::Relaxed);
+    let next = Arc::new(AtomicU64::new(0));
+    let done_set: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(done_list));
+    let mut errors: Vec<String> = Vec::new();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let app = app.clone();
+            let ctl = ctl.clone();
+            let id = id.clone();
+            let url = url.clone();
+            let dest = dest.clone();
+            let next = next.clone();
+            let done_set = done_set.clone();
+            handles.push(scope.spawn(move || {
+                worker(&app, &ctl, &id, &url, &dest, total, chunks, &next, &done_set);
+            }));
+        }
+        for h in handles {
+            if let Err(e) = h.join() {
+                errors.push(format!("线程异常：{e:?}"));
+            }
+        }
+    });
+
+    if ctl.cancel.load(Ordering::Relaxed) {
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(meta_path(&dest));
+        emit(&ctl, &app, &id, "canceled", "");
+        return;
+    }
+
+    let done_now = ctl.done.load(Ordering::Relaxed);
+    if total > 0 && done_now < total {
+        // 没下完：保留 .smdl 以便续传
+        let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
+        save_meta(&dest, &url, total, &list);
+        if ctl.pause.load(Ordering::Relaxed) {
+            emit(&ctl, &app, &id, "paused", "");
+        } else {
+            let msg = errors.first().cloned().unwrap_or_else(|| "连接中断".into());
+            emit(&ctl, &app, &id, "failed", &msg);
+        }
+        return;
+    }
+
+    let _ = fs::remove_file(meta_path(&dest));
+    emit(&ctl, &app, &id, "done", "");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker(
+    app: &AppHandle,
+    ctl: &Arc<Ctl>,
+    id: &str,
+    url: &str,
+    dest: &Path,
+    total: u64,
+    chunks: u32,
+    next: &AtomicU64,
+    done_set: &Arc<Mutex<Vec<u32>>>,
+) {
+    let mut file = match OpenOptions::new().write(true).open(dest) {
+        Ok(f) => f,
+        Err(e) => {
+            emit(ctl, app, id, "failed", &format!("无法写入：{e}"));
+            ctl.cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let agent = agent();
+
+    loop {
+        if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if index >= chunks as u64 {
+            return;
+        }
+        let index = index as u32;
+
+        // 已下过的分片直接跳过
+        if done_set.lock().map(|g| g.contains(&index)).unwrap_or(false) {
+            continue;
+        }
+
+        let (start, end) = range_of(index, CHUNK, total);
+        let resp = agent
+            .get(url)
+            .set("Range", &format!("bytes={start}-{end}"))
+            .call();
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                emit(ctl, app, id, "failed", &format!("分片 {index} 请求失败：{e}"));
+                return;
+            }
+        };
+
+        if let Err(e) = file.seek(SeekFrom::Start(start)) {
+            emit(ctl, app, id, "failed", &format!("定位失败：{e}"));
+            return;
+        }
+
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut written = 0u64;
+        loop {
+            if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if file.write_all(&buf[..n]).is_err() {
+                        emit(ctl, app, id, "failed", "写入磁盘失败");
+                        return;
+                    }
+                    written += n as u64;
+                    ctl.done.fetch_add(n as u64, Ordering::Relaxed);
+                    emit(ctl, app, id, "running", "");
+                }
+                Err(e) => {
+                    emit(ctl, app, id, "failed", &format!("读取失败：{e}"));
+                    return;
+                }
+            }
+        }
+
+        // 本片写完：记账
+        if written > 0 {
+            if let Ok(mut g) = done_set.lock() {
+                g.push(index);
+            }
+            if let Ok(mut g) = ctl.chunks_done.lock() {
+                g.push(index);
+            }
+            let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
+            save_meta(dest, url, total, &list);
+        }
+    }
+}
+
+fn stream_whole(
+    app: &AppHandle,
+    ctl: &Arc<Ctl>,
+    id: &str,
+    url: &str,
+    dest: &Path,
+    total: u64,
+) -> Result<(), String> {
+    let resp = agent().get(url).call().map_err(|e| format!("请求失败：{e}"))?;
+    let mut reader = resp.into_reader();
+    let mut file = OpenOptions::new().write(true).open(dest).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    ctl.done.store(0, Ordering::Relaxed);
+    ctl.total.store(total, Ordering::Relaxed);
+
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
+            return Err("已停止".into());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                file.write_all(&buf[..n]).map_err(|e| format!("写入失败：{e}"))?;
+                ctl.done.fetch_add(n as u64, Ordering::Relaxed);
+                emit(ctl, app, id, "running", "");
+            }
+            Err(e) => return Err(format!("读取失败：{e}")),
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn dl_start(
+    app: AppHandle,
+    state: State<'_, Arc<DlState>>,
+    id: String,
+    url: String,
+    dir: String,
+    conns: Option<u32>,
+    resume_path: Option<String>,
+) -> Result<String, String> {
+    let folder = if dir.trim().is_empty() {
+        downloads_dir()
+    } else {
+        PathBuf::from(&dir)
+    };
+    fs::create_dir_all(&folder).map_err(|e| format!("目录不可用：{e}"))?;
+
+    let probe = probe_url(&url)?;
+    let dest = match resume_path {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => unique_file(&folder.join(&probe.name)),
+    };
+
+    let ctl = Arc::new(Ctl::default());
+    if let Ok(mut map) = state.tasks.lock() {
+        map.insert(id.clone(), ctl.clone());
+    }
+
+    let app2 = app.clone();
+    let id2 = id.clone();
+    let url2 = probe.url.clone();
+    let dest2 = dest.clone();
+    let total = probe.size;
+    let ranges = probe.ranges;
+    let workers = conns.unwrap_or(8);
+
+    std::thread::spawn(move || {
+        run_task(app2, ctl, id2, url2, dest2, total, ranges, workers);
+    });
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn dl_pause(state: State<'_, Arc<DlState>>, id: String) {
+    if let Ok(map) = state.tasks.lock() {
+        if let Some(c) = map.get(&id) {
+            c.pause.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
+fn dl_cancel(state: State<'_, Arc<DlState>>, id: String) {
+    if let Ok(map) = state.tasks.lock() {
+        if let Some(c) = map.get(&id) {
+            c.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
+fn dl_forget(state: State<'_, Arc<DlState>>, id: String) {
+    if let Ok(mut map) = state.tasks.lock() {
+        map.remove(&id);
+    }
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    if Path::new(&path).exists() {
+        std::process::Command::new("explorer").arg(&path).spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err("未找到".into())
+    }
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("未找到".into());
+    }
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{}", p.to_string_lossy()))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/* ================= 入口 ================= */
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .manage(Arc::new(DlState::default()))
+        .invoke_handler(tauri::generate_handler![
+            win_minimize,
+            win_toggle_maximize,
+            win_close,
+            prefs_get,
+            prefs_set,
+            dl_probe,
+            dl_start,
+            dl_pause,
+            dl_cancel,
+            dl_forget,
+            default_dir,
+            open_path,
+            reveal_path
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Shadowmoon Downloader");
+}
+
+/* ================= 单元测试 ================= */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range_total() {
+        assert_eq!(total_of_content_range("bytes 0-0/1234567"), Some(1234567));
+        assert_eq!(total_of_content_range("bytes 0-1023/*"), None);
+        assert_eq!(total_of_content_range("nonsense"), None);
+    }
+
+    #[test]
+    fn picks_names_from_headers_and_urls() {
+        assert_eq!(
+            pick_name("https://a.com/x.bin", Some("attachment; filename=\"电影.mkv\"")),
+            "电影.mkv"
+        );
+        assert_eq!(
+            pick_name("https://a.com/x", Some("attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95.zip")),
+            "测试.zip"
+        );
+        assert_eq!(pick_name("https://a.com/files/report%20v2.pdf?token=1", None), "report v2.pdf");
+        assert_eq!(pick_name("https://a.com/", None), "download.bin");
+    }
+
+    #[test]
+    fn sanitises_names() {
+        assert_eq!(sanitize_name("a/b:c*?.txt"), "a_b_c__.txt");
+        assert_eq!(sanitize_name("  .. "), "");
+    }
+
+    #[test]
+    fn plans_chunks() {
+        assert_eq!(chunk_count(0, CHUNK), 1);
+        assert_eq!(chunk_count(CHUNK, CHUNK), 1);
+        assert_eq!(chunk_count(CHUNK + 1, CHUNK), 2);
+        assert_eq!(range_of(0, CHUNK, CHUNK * 3), (0, CHUNK - 1));
+        assert_eq!(range_of(2, CHUNK, CHUNK * 3), (CHUNK * 2, CHUNK * 3 - 1));
+        // 最后一片不足整块
+        let (s, e) = range_of(1, CHUNK, CHUNK + 10);
+        assert_eq!((s, e), (CHUNK, CHUNK + 9));
+    }
+
+    #[test]
+    fn dedupes_target_names() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".test-tmp").join(format!("u-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("a.zip");
+        assert_eq!(unique_file(&target), target);
+        fs::write(&target, b"x").unwrap();
+        assert!(unique_file(&target).to_string_lossy().ends_with("a (2).zip"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
