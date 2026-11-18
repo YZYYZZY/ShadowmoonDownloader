@@ -318,6 +318,8 @@ struct Progress {
     /// 字节/秒；暂停或结束时为 0
     speed: u64,
     conns: u32,
+    /// 分片状态数组（0/1/2）；分片过多时为空，避免事件过大
+    chunks: Vec<u8>,
     status: String,
     message: String,
 }
@@ -329,6 +331,8 @@ struct Ctl {
     total: AtomicU64,
     conns: AtomicU64,
     chunks_done: Mutex<Vec<u32>>,
+    /// 每个分片的状态：0 待下 / 1 下载中 / 2 已完成
+    chunk_state: Mutex<Vec<u8>>,
     /// (上次上报时间, 上次上报的字节数)
     tick: Mutex<(Instant, u64)>,
 }
@@ -342,6 +346,7 @@ impl Default for Ctl {
             total: AtomicU64::new(0),
             conns: AtomicU64::new(1),
             chunks_done: Mutex::new(Vec::new()),
+            chunk_state: Mutex::new(Vec::new()),
             tick: Mutex::new((Instant::now() - Duration::from_secs(5), 0)),
         }
     }
@@ -362,6 +367,11 @@ fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
     let done = ctl.done.load(Ordering::Relaxed);
     let total = ctl.total.load(Ordering::Relaxed);
     let conns = ctl.conns.load(Ordering::Relaxed) as u32;
+    let chunks = ctl
+        .chunk_state
+        .lock()
+        .map(|g| if g.len() <= 4096 { g.clone() } else { Vec::new() })
+        .unwrap_or_default();
 
     // 下载中按 150ms 节流；状态变化（暂停/完成/失败）必须立刻上报
     let mut speed = 0u64;
@@ -388,6 +398,7 @@ fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
             total,
             speed,
             conns,
+            chunks: chunks.clone(),
             status: status.to_string(),
             message: message.to_string(),
         },
@@ -492,6 +503,15 @@ fn run_task(
     if let Ok(mut g) = ctl.chunks_done.lock() {
         *g = done_list.clone();
     }
+    let mut states = vec![0u8; chunks as usize];
+    for &i in &done_list {
+        if let Some(slot) = states.get_mut(i as usize) {
+            *slot = 2;
+        }
+    }
+    if let Ok(mut g) = ctl.chunk_state.lock() {
+        *g = states;
+    }
 
     // 预分配文件（失败不影响下载，只是少一层优化）
     match OpenOptions::new().create(true).write(true).open(&dest) {
@@ -583,6 +603,56 @@ fn run_task(
     emit(&ctl, &app, &id, "done", "");
 }
 
+impl Ctl {
+    fn mark_chunk(&self, index: u32, state: u8) {
+        if let Ok(mut g) = self.chunk_state.lock() {
+            if let Some(slot) = g.get_mut(index as usize) {
+                *slot = state;
+            }
+        }
+    }
+}
+
+/// 下载一个字节区间并写入文件（不负责记账）。`stop` 返回 true 时立即中断。
+#[allow(clippy::too_many_arguments)]
+fn fetch_range(
+    agent: &ureq::Agent,
+    url: &str,
+    file: &mut std::fs::File,
+    start: u64,
+    end: u64,
+    limiter: &Limiter,
+    stop: &dyn Fn() -> bool,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<u64, String> {
+    let resp = agent
+        .get(url)
+        .set("Range", &format!("bytes={start}-{end}"))
+        .call()
+        .map_err(|e| format!("请求失败：{e}"))?;
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("定位失败：{e}"))?;
+
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut written = 0u64;
+    loop {
+        if stop() {
+            return Err("已停止".into());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                file.write_all(&buf[..n]).map_err(|e| format!("写入失败：{e}"))?;
+                written += n as u64;
+                limiter.acquire(n as u64);
+                on_bytes(n as u64);
+            }
+            Err(e) => return Err(format!("读取失败：{e}")),
+        }
+    }
+    Ok(written)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     app: &AppHandle,
@@ -622,59 +692,48 @@ fn worker(
         }
 
         let (start, end) = range_of(index, CHUNK, total);
-        let resp = agent
-            .get(url)
-            .set("Range", &format!("bytes={start}-{end}"))
-            .call();
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                emit(ctl, app, id, "failed", &format!("分片 {index} 请求失败：{e}"));
-                return;
-            }
-        };
+        ctl.mark_chunk(index, 1);
+        emit(ctl, app, id, "running", "");
 
-        if let Err(e) = file.seek(SeekFrom::Start(start)) {
-            emit(ctl, app, id, "failed", &format!("定位失败：{e}"));
-            return;
-        }
+        let result = fetch_range(
+            &agent,
+            url,
+            &mut file,
+            start,
+            end,
+            limiter,
+            &|| ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed),
+            |n| {
+                ctl.done.fetch_add(n, Ordering::Relaxed);
+                emit(ctl, app, id, "running", "");
+            },
+        );
 
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut written = 0u64;
-        loop {
-            if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if file.write_all(&buf[..n]).is_err() {
-                        emit(ctl, app, id, "failed", "写入磁盘失败");
-                        return;
+        match result {
+            Ok(written) => {
+                if written > 0 {
+                    ctl.mark_chunk(index, 2);
+                    if let Ok(mut g) = done_set.lock() {
+                        g.push(index);
                     }
-                    written += n as u64;
-                    ctl.done.fetch_add(n as u64, Ordering::Relaxed);
-                    limiter.acquire(n as u64);
-                    emit(ctl, app, id, "running", "");
+                    if let Ok(mut g) = ctl.chunks_done.lock() {
+                        g.push(index);
+                    }
+                    let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
+                    save_meta(dest, url, total, &list);
+                } else {
+                    ctl.mark_chunk(index, 0);
                 }
-                Err(e) => {
-                    emit(ctl, app, id, "failed", &format!("读取失败：{e}"));
+            }
+            Err(e) => {
+                ctl.mark_chunk(index, 0);
+                // 暂停 / 取消导致的中断不算失败
+                if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                emit(ctl, app, id, "failed", &format!("分片 {index} {e}"));
+                return;
             }
-        }
-
-        // 本片写完：记账
-        if written > 0 {
-            if let Ok(mut g) = done_set.lock() {
-                g.push(index);
-            }
-            if let Ok(mut g) = ctl.chunks_done.lock() {
-                g.push(index);
-            }
-            let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
-            save_meta(dest, url, total, &list);
         }
     }
 }
@@ -970,5 +1029,111 @@ mod tests {
         assert!(probe.ranges, "应识别出服务器支持 Range");
         assert_eq!(probe.name, "x.bin");
         let _ = server.join();
+    }
+
+    /// 真并发：4 个线程各下一个区间，服务端统计连接数，最后逐字节校验拼接结果。
+    #[test]
+    fn downloads_ranges_concurrently() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let total = body.len() as u64;
+        let body = Arc::new(body);
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_body = body.clone();
+        let server_hits = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let body = server_body.clone();
+                let hits = server_hits.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut range: Option<(u64, u64)> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            let spec = line.split("bytes=").nth(1).unwrap_or("").trim().to_string();
+                            if let Some((a, b)) = spec.split_once('-') {
+                                let start: u64 = a.trim().parse().unwrap_or(0);
+                                let end: u64 = b.trim().parse().unwrap_or(total - 1);
+                                range = Some((start, end.min(total - 1)));
+                            }
+                        }
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let Some((start, end)) = range else { return };
+                    let part = &body[start as usize..=end as usize];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        part.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(part);
+                });
+            }
+        });
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".test-tmp")
+            .join(format!("par-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        let f = OpenOptions::new().create(true).write(true).open(&dest).unwrap();
+        f.set_len(total).unwrap();
+        drop(f);
+
+        let workers = 4u64;
+        let per = total / workers;
+        let url = format!("http://127.0.0.1:{port}/x.bin");
+        let limiter = Limiter::default();
+
+        std::thread::scope(|scope| {
+            for i in 0..workers {
+                let dest = dest.clone();
+                let url = url.clone();
+                let limiter = &limiter;
+                scope.spawn(move || {
+                    let mut file = OpenOptions::new().write(true).open(&dest).unwrap();
+                    let start = i * per;
+                    let end = if i == workers - 1 { total - 1 } else { start + per - 1 };
+                    let n = fetch_range(&agent(), &url, &mut file, start, end, limiter, &|| false, |_| {})
+                        .unwrap();
+                    assert_eq!(n, end - start + 1, "分片 {i} 字节数不对");
+                });
+            }
+        });
+
+        let got = fs::read(&dest).unwrap();
+        assert_eq!(got.len() as u64, total);
+        assert_eq!(got, *body, "并发写入后内容必须与源一致");
+        assert!(
+            hits.load(Ordering::SeqCst) >= workers as usize,
+            "应产生至少 {workers} 个连接，实际 {}",
+            hits.load(Ordering::SeqCst)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limiter_throttles_throughput() {
+        let limiter = Limiter { bps: AtomicU64::new(64 * 1024), tokens: Mutex::new((Instant::now(), 0.0)) };
+        let start = Instant::now();
+        // 128 KB @ 64 KB/s ≈ 1 秒（桶里先有不到 64KB 的余量，放宽下限）
+        for _ in 0..8 {
+            limiter.acquire(16 * 1024);
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(elapsed >= 0.5, "限速未生效，用时 {elapsed:.2}s");
     }
 }

@@ -329,6 +329,7 @@ body {
     "main actions"
     "meta meta"
     "bar bar"
+    "segs segs"
     "foot foot";
   gap: 4px 10px;
   padding: 9px 11px 7px;
@@ -558,3 +559,32 @@ body {
 ::-webkit-scrollbar-thumb { background: var(--sm-line-strong); border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--sm-fg-3); }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ============ 分片状态条（并发可视化） ============ */
+.segs {
+  grid-area: segs;
+  display: flex;
+  gap: 1px;
+  height: 6px;
+  margin-top: 1px;
+}
+
+.segs i {
+  flex: 1 1 0;
+  min-width: 1px;
+  border-radius: 1px;
+  background: var(--sm-line);
+  transition: background 120ms var(--sm-ease);
+}
+
+.segs i.done { background: var(--sm-gold); opacity: 0.6; }
+
+.segs i.live {
+  background: var(--sm-gold);
+  animation: seg-live 900ms var(--sm-ease) infinite alternate;
+}
+
+@keyframes seg-live {
+  from { opacity: 1; }
+  to { opacity: 0.35; }
+}

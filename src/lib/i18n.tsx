@@ -90,6 +90,8 @@ const DOWNLOADER_EN: Dict = {
   "程序": "Apps",
   "图片": "Images",
   "其他": "Other",
+  "{n} 连接": "{n} conns",
+  "段": "segments",
   // v0.2 任务管理与分类
 };
 

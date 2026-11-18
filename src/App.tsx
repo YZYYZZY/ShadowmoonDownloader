@@ -23,6 +23,8 @@ interface Task {
   status: Status;
   message: string;
   category: Category;
+  /** 每个分片的状态：0 待下 / 1 下载中 / 2 已完成 */
+  chunks: number[];
 }
 
 interface Progress {
@@ -31,6 +33,7 @@ interface Progress {
   total: number;
   speed: number;
   conns: number;
+  chunks: number[];
   status: string;
   message: string;
 }
@@ -82,6 +85,7 @@ const DEMO_TASKS: Task[] = [
     status: "running",
     message: "",
     category: "archive",
+    chunks: Array.from({ length: 64 }, (_, i) => (i < 22 ? 2 : i === 22 ? 1 : 0)),
   },
   {
     id: "demo-2",
@@ -95,6 +99,7 @@ const DEMO_TASKS: Task[] = [
     status: "done",
     message: "",
     category: "video",
+    chunks: Array.from({ length: 64 }, () => 2),
   },
 ];
 
@@ -210,6 +215,7 @@ export default function App() {
               conns: p.conns || x.conns,
               status: p.status as Status,
               message: p.message,
+              chunks: p.chunks && p.chunks.length > 0 ? p.chunks : x.chunks,
             }
           : x;
       setTasks((prev) => prev.map(patch));
@@ -322,6 +328,7 @@ export default function App() {
           status: runnable ? "resolving" : "queued",
           message: "",
           category: categoryOf(name || url),
+          chunks: [],
         });
       }
       setTasks((prev) => [...added, ...prev]);
@@ -717,8 +724,23 @@ export default function App() {
                       <i style={indet ? undefined : { width: `${pct}%` }} />
                     </div>
 
+                    {x.chunks.length > 1 && (
+                      <div className="segs" aria-hidden>
+                        {x.chunks.map((st, i) => (
+                          <i key={i} className={st === 2 ? "done" : st === 1 ? "live" : ""} />
+                        ))}
+                      </div>
+                    )}
+
                     <div className="task-foot mono">
-                      <span>{x.conns > 1 ? `${x.conns} × ` : ""}{x.total > 0 ? `${pct.toFixed(0)}%` : ""}</span>
+                      <span>
+                        {x.conns > 1 ? `${t("{n} 连接", { n: x.conns })} · ` : ""}
+                        {x.chunks.length > 1
+                          ? `${x.chunks.filter((v) => v === 2).length}/${x.chunks.length} ${t("段")}`
+                          : x.total > 0
+                            ? `${pct.toFixed(0)}%`
+                            : ""}
+                      </span>
                       {retryRef.current[x.id] > 0 && x.status !== "done" && (
                         <span className="retry">{t("重试 {n}/{max}", { n: retryRef.current[x.id], max: MAX_RETRY })}</span>
                       )}
