@@ -1,6 +1,6 @@
 [package]
 name = "shadowmoon-downloader"
-version = "0.3.0"
+version = "0.4.0"
 description = "Shadowmoon Downloader"
 authors = ["Shadowmoon"]
 edition = "2021"

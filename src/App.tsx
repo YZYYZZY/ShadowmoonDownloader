@@ -23,6 +23,11 @@ interface Task {
   status: Status;
   message: string;
   category: Category;
+  /** 本次任务的目标并发上限，与是否智能 */
+  maxConns: number;
+  smart: boolean;
+  /** 每片字节数 */
+  chunkBytes: number;
   /** 每个分片的状态：0 待下 / 1 下载中 / 2 已完成 */
   chunks: number[];
 }
@@ -33,6 +38,7 @@ interface Progress {
   total: number;
   speed: number;
   conns: number;
+  chunkBytes: number;
   chunks: number[];
   status: string;
   message: string;
@@ -47,6 +53,8 @@ const OPT_KEY = "shadowmoon.downloader.opts";
 const MAX_RETRY = 2;
 
 const LIMITS = [0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024];
+/** 并发档位：智能模式是上限，固定模式就是实际连接数 */
+const CONN_CAPS = [1, 2, 4, 8, 16, 32, 64, 128];
 
 const CATS: Category[] = ["video", "music", "doc", "archive", "app", "image", "other"];
 
@@ -81,10 +89,13 @@ const DEMO_TASKS: Task[] = [
     done: 1_842_000_000,
     total: 5_368_709_120,
     speed: 12_400_000,
-    conns: 8,
+    conns: 16,
     status: "running",
     message: "",
     category: "archive",
+    maxConns: 32,
+    smart: true,
+    chunkBytes: 8 * 1024 * 1024,
     chunks: Array.from({ length: 64 }, (_, i) => (i < 22 ? 2 : i === 22 ? 1 : 0)),
   },
   {
@@ -95,10 +106,13 @@ const DEMO_TASKS: Task[] = [
     done: 486_000_000,
     total: 486_000_000,
     speed: 0,
-    conns: 8,
+    conns: 32,
     status: "done",
     message: "",
     category: "video",
+    maxConns: 32,
+    smart: true,
+    chunkBytes: 4 * 1024 * 1024,
     chunks: Array.from({ length: 64 }, () => 2),
   },
 ];
@@ -116,7 +130,14 @@ function fmtLeft(done: number, total: number, speed: number): string {
   return `${Math.floor(left / 3600)}h ${Math.round((left % 3600) / 60)}m`;
 }
 
-function loadOpts(): { maxActive: number; limit: number; classify: boolean; capture: boolean; after: AfterDone } {
+function loadOpts(): {
+  maxActive: number;
+  limit: number;
+  classify: boolean;
+  capture: boolean;
+  after: AfterDone;
+  smart: boolean;
+} {
   try {
     const raw = JSON.parse(localStorage.getItem(OPT_KEY) ?? "{}");
     return {
@@ -125,9 +146,10 @@ function loadOpts(): { maxActive: number; limit: number; classify: boolean; capt
       classify: raw.classify !== false,
       capture: raw.capture === true,
       after: raw.after === "open" || raw.after === "folder" ? raw.after : "none",
+      smart: raw.smart !== false,
     };
   } catch {
-    return { maxActive: 3, limit: 0, classify: true, capture: false, after: "none" };
+    return { maxActive: 3, limit: 0, classify: true, capture: false, after: "none", smart: true };
   }
 }
 
@@ -145,14 +167,15 @@ export default function App() {
       return "";
     }
   });
-  const [conns, setConns] = useState(() => {
+  const [maxConns, setMaxConns] = useState(() => {
     try {
       const n = Number(localStorage.getItem(CONN_KEY));
-      return n > 0 ? n : 8;
+      return CONN_CAPS.includes(n) ? n : 32;
     } catch {
-      return 8;
+      return 32;
     }
   });
+  const [smart, setSmart] = useState(boot.smart);
   const [maxActive, setMaxActive] = useState(boot.maxActive);
   const [limit, setLimit] = useState(boot.limit);
   const [classify, setClassify] = useState(boot.classify);
@@ -181,11 +204,14 @@ export default function App() {
   /* ---------- 偏好持久化 ---------- */
   useEffect(() => {
     try {
-      localStorage.setItem(OPT_KEY, JSON.stringify({ maxActive, limit, classify, capture, after }));
+      localStorage.setItem(
+        OPT_KEY,
+        JSON.stringify({ maxActive, limit, classify, capture, after, smart })
+      );
     } catch {
       /* 忽略 */
     }
-  }, [maxActive, limit, classify, capture, after]);
+  }, [maxActive, limit, classify, capture, after, smart]);
 
   useEffect(() => {
     if (!isShell()) return;
@@ -215,6 +241,7 @@ export default function App() {
               conns: p.conns || x.conns,
               status: p.status as Status,
               message: p.message,
+              chunkBytes: p.chunkBytes || x.chunkBytes,
               chunks: p.chunks && p.chunks.length > 0 ? p.chunks : x.chunks,
             }
           : x;
@@ -247,9 +274,10 @@ export default function App() {
           id,
           url,
           dir,
-          conns,
+          conns: maxConns,
           resumePath: resumePath ?? null,
           classify,
+          smart,
         });
         setTasks((prev) =>
           prev.map((x) =>
@@ -265,7 +293,7 @@ export default function App() {
         startingRef.current.delete(id);
       }
     },
-    [classify, conns, dir, td]
+    [classify, dir, maxConns, smart, td]
   );
 
   /* ---------- 队列：活动数未满就放行排队的任务 ---------- */
@@ -324,17 +352,20 @@ export default function App() {
           done: 0,
           total: 0,
           speed: 0,
-          conns,
+          conns: smart ? 4 : maxConns,
           status: runnable ? "resolving" : "queued",
           message: "",
           category: categoryOf(name || url),
+          maxConns,
+          smart,
+          chunkBytes: 0,
           chunks: [],
         });
       }
       setTasks((prev) => [...added, ...prev]);
       added.filter((x) => x.status === "resolving").forEach((x) => void startTask(x.id, x.url));
     },
-    [conns, demo, maxActive, notify, startTask, t]
+    [demo, maxActive, maxConns, notify, smart, startTask, t]
   );
 
   const addFromInput = useCallback(() => {
@@ -574,29 +605,47 @@ export default function App() {
                 <button className="btn" onClick={() => void importFile()}>{t("导入文件")}</button>
               </div>
               <div className="conns">
-                <span className="label">{t("连接数")}</span>
-                <input
-                  type="range"
-                  min={1}
-                  max={16}
-                  step={1}
-                  value={conns}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    setConns(n);
-                    try {
-                      localStorage.setItem(CONN_KEY, String(n));
-                    } catch {
-                      /* 忽略 */
-                    }
-                  }}
-                />
-                <b className="mono">{conns}</b>
+                <span className="label">{t("线程")}</span>
+                <span className="conns-hint mono">
+                  {smart ? `${t("智能")} ≤ ${maxConns}` : maxConns}
+                </span>
               </div>
             </div>
           </div>
 
           <div className="options">
+            <label className="opt">
+              <span className="label">{t("连接策略")}</span>
+              <select
+                className="sel"
+                value={smart ? "smart" : "fixed"}
+                onChange={(e) => setSmart(e.target.value === "smart")}
+              >
+                <option value="smart">{t("智能")}</option>
+                <option value="fixed">{t("固定")}</option>
+              </select>
+            </label>
+
+            <label className="opt">
+              <span className="label">{smart ? t("上限") : t("连接数")}</span>
+              <select
+                className="sel"
+                value={maxConns}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  setMaxConns(n);
+                  try {
+                    localStorage.setItem(CONN_KEY, String(n));
+                  } catch {
+                    /* 忽略 */
+                  }
+                }}
+              >
+                {CONN_CAPS.map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
+              </select>
+            </label>
             <label className="opt">
               <span className="label">{t("全局限速")}</span>
               <select
@@ -734,7 +783,13 @@ export default function App() {
 
                     <div className="task-foot mono">
                       <span>
-                        {x.conns > 1 ? `${t("{n} 连接", { n: x.conns })} · ` : ""}
+                        {x.smart
+                          ? `${x.conns}/${x.maxConns} ${t("连接")}`
+                          : t("{n} 连接", { n: x.conns })}
+                        {x.chunkBytes > 0 && x.chunks.length > 1
+                          ? ` · ${fmtSize(x.chunkBytes)}${t("/片")}`
+                          : ""}
+                        {" · "}
                         {x.chunks.length > 1
                           ? `${x.chunks.filter((v) => v === 2).length}/${x.chunks.length} ${t("段")}`
                           : x.total > 0

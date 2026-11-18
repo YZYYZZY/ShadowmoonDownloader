@@ -13,7 +13,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -21,9 +21,22 @@ use std::{
 use tauri::{AppHandle, Emitter, State, Window};
 
 const EVT: &str = "dl:progress";
-const CHUNK: u64 = 4 * 1024 * 1024;
-/// 单个连接最多用几个线程（再多对普通服务器是骚扰）
-const MAX_CONNS: u32 = 16;
+/// 分片大小区间：太小调度开销大，太大负载不均
+const MIN_CHUNK: u64 = 256 * 1024;
+const MAX_CHUNK: u64 = 16 * 1024 * 1024;
+/// 智能模式的连接上限
+const MAX_CONNS: u32 = 128;
+/// 智能模式的起点：先用 4 连探路，再按收益翻倍
+const SMART_START: u32 = 4;
+
+/// 分片大小自适应：按「每个连接 4 片」估算，再夹到 [256KB, 16MB]。
+fn chunk_size_for(total: u64, conns: u32) -> u64 {
+    if total == 0 {
+        return MIN_CHUNK;
+    }
+    let target = (conns.max(1) as u64) * 4;
+    (total / target).clamp(MIN_CHUNK, MAX_CHUNK)
+}
 
 /* ================= 窗口控制 ================= */
 
@@ -318,6 +331,8 @@ struct Progress {
     /// 字节/秒；暂停或结束时为 0
     speed: u64,
     conns: u32,
+    /// 每片字节数
+    chunk_bytes: u64,
     /// 分片状态数组（0/1/2）；分片过多时为空，避免事件过大
     chunks: Vec<u8>,
     status: String,
@@ -330,6 +345,10 @@ struct Ctl {
     done: AtomicU64,
     total: AtomicU64,
     conns: AtomicU64,
+    /// 当前真正在下载的线程数（智能模式下会动态变化）
+    active: AtomicU32,
+    /// 本次任务的分片大小
+    chunk: AtomicU64,
     chunks_done: Mutex<Vec<u32>>,
     /// 每个分片的状态：0 待下 / 1 下载中 / 2 已完成
     chunk_state: Mutex<Vec<u8>>,
@@ -345,6 +364,8 @@ impl Default for Ctl {
             done: AtomicU64::new(0),
             total: AtomicU64::new(0),
             conns: AtomicU64::new(1),
+            active: AtomicU32::new(1),
+            chunk: AtomicU64::new(MIN_CHUNK),
             chunks_done: Mutex::new(Vec::new()),
             chunk_state: Mutex::new(Vec::new()),
             tick: Mutex::new((Instant::now() - Duration::from_secs(5), 0)),
@@ -366,7 +387,8 @@ impl Default for DlState {
 fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
     let done = ctl.done.load(Ordering::Relaxed);
     let total = ctl.total.load(Ordering::Relaxed);
-    let conns = ctl.conns.load(Ordering::Relaxed) as u32;
+    let conns = ctl.active.load(Ordering::Relaxed);
+    let chunk_bytes = ctl.chunk.load(Ordering::Relaxed);
     let chunks = ctl
         .chunk_state
         .lock()
@@ -398,6 +420,7 @@ fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
             total,
             speed,
             conns,
+            chunk_bytes,
             chunks: chunks.clone(),
             status: status.to_string(),
             message: message.to_string(),
@@ -419,18 +442,20 @@ fn meta_path(dest: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn load_meta(dest: &Path, url: &str) -> Option<Meta> {
+fn load_meta(dest: &Path, url: &str, total: u64) -> Option<Meta> {
     let text = fs::read_to_string(meta_path(dest)).ok()?;
     let meta: Meta = serde_json::from_str(&text).ok()?;
-    if meta.url == url && meta.chunk == CHUNK {
+    // URL、总大小、分片尺寸三者一致才敢续传，否则分片映射会错位
+    if meta.url == url && meta.total == total && meta.chunk >= MIN_CHUNK && meta.chunk <= MAX_CHUNK {
         Some(meta)
     } else {
         None
     }
 }
 
-fn save_meta(dest: &Path, url: &str, total: u64, done: &[u32]) {
-    let meta = Meta { url: url.to_string(), total, chunk: CHUNK, done: done.to_vec() };
+/// 记录已完成分片；分片尺寸随任务走，续传时沿用。
+fn save_meta(dest: &Path, url: &str, total: u64, chunk: u64, done: &[u32]) {
+    let meta = Meta { url: url.to_string(), total, chunk, done: done.to_vec() };
     if let Ok(text) = serde_json::to_string(&meta) {
         let _ = fs::write(meta_path(dest), text);
     }
@@ -481,18 +506,26 @@ fn run_task(
     dest: PathBuf,
     total: u64,
     ranges: bool,
-    conns: u32,
+    max_conns: u32,
+    smart: bool,
 ) {
     ctl.total.store(total, Ordering::Relaxed);
-    let chunks = chunk_count(total, CHUNK);
 
-    // 续传：读回已完成分片
+    // 续传沿用旧分片尺寸；新任务按目标并发自适应
+    let meta = load_meta(&dest, &url, total);
+    let chunk = meta
+        .as_ref()
+        .map(|m| m.chunk)
+        .unwrap_or_else(|| chunk_size_for(total, max_conns));
+    ctl.chunk.store(chunk, Ordering::Relaxed);
+    let chunks = chunk_count(total, chunk);
+
     let mut done_list: Vec<u32> = Vec::new();
     let mut already = 0u64;
-    if let Some(meta) = load_meta(&dest, &url) {
+    if let Some(meta) = &meta {
         for &i in &meta.done {
             if i < chunks {
-                let (s, e) = range_of(i, CHUNK, total);
+                let (s, e) = range_of(i, chunk, total);
                 already += e - s + 1;
                 done_list.push(i);
             }
@@ -526,11 +559,16 @@ fn run_task(
         }
     }
 
+    let workers = max_conns.clamp(1, MAX_CONNS).min(chunks.max(1));
+    let start_active = if smart { SMART_START.min(workers) } else { workers };
+    ctl.conns.store(workers as u64, Ordering::Relaxed);
+    ctl.active.store(start_active, Ordering::Relaxed);
     emit(&ctl, &app, &id, "running", "");
 
     if !ranges {
         // 服务器不支持 Range：单连接顺序写
         ctl.conns.store(1, Ordering::Relaxed);
+        ctl.active.store(1, Ordering::Relaxed);
         let result = stream_whole(&app, &ctl, &limiter, &id, &url, &dest, total);
         if let Err(e) = result {
             if ctl.cancel.load(Ordering::Relaxed) {
@@ -550,15 +588,24 @@ fn run_task(
         return;
     }
 
-    let workers = conns.clamp(1, MAX_CONNS).min(chunks.max(1));
-    ctl.conns.store(workers as u64, Ordering::Relaxed);
     let next = Arc::new(AtomicU64::new(0));
     let done_set: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(done_list));
     let mut errors: Vec<String> = Vec::new();
 
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for _ in 0..workers {
+
+        // 智能控制器：每 1.5s 采样一次，速度有 15% 以上增益就翻倍连接数
+        if smart && workers > start_active {
+            let app = app.clone();
+            let ctl = ctl.clone();
+            let id = id.clone();
+            handles.push(scope.spawn(move || {
+                controller(&app, &ctl, &id, workers);
+            }));
+        }
+
+        for my in 0..workers {
             let app = app.clone();
             let ctl = ctl.clone();
             let id = id.clone();
@@ -568,7 +615,7 @@ fn run_task(
             let done_set = done_set.clone();
             let limiter = limiter.clone();
             handles.push(scope.spawn(move || {
-                worker(&app, &ctl, &limiter, &id, &url, &dest, total, chunks, &next, &done_set);
+                worker(&app, &ctl, &limiter, &id, &url, &dest, total, chunk, chunks, &next, &done_set, my);
             }));
         }
         for h in handles {
@@ -578,18 +625,11 @@ fn run_task(
         }
     });
 
-    if ctl.cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_file(&dest);
-        let _ = fs::remove_file(meta_path(&dest));
-        emit(&ctl, &app, &id, "canceled", "");
-        return;
-    }
-
     let done_now = ctl.done.load(Ordering::Relaxed);
     if total > 0 && done_now < total {
         // 没下完：保留 .smdl 以便续传
         let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
-        save_meta(&dest, &url, total, &list);
+        save_meta(&dest, &url, total, chunk, &list);
         if ctl.pause.load(Ordering::Relaxed) {
             emit(&ctl, &app, &id, "paused", "");
         } else {
@@ -653,6 +693,48 @@ fn fetch_range(
     Ok(written)
 }
 
+/// 智能扩容规则（纯函数，便于测试）：
+/// 速率比历史最好值高出 15% 才翻倍，否则停在拐点。
+fn grow_active(active: u32, max_conns: u32, rate: f64, best: f64) -> (u32, f64) {
+    let next = if best > 0.0 && rate > best * 1.15 && active < max_conns {
+        (active * 2).min(max_conns)
+    } else {
+        active
+    };
+    (next, best.max(rate))
+}
+
+/// 智能控制器：先用少量连接探路，速度还能涨就继续翻倍，涨不动就停在拐点。
+fn controller(app: &AppHandle, ctl: &Arc<Ctl>, id: &str, max_conns: u32) {
+    let mut best: f64 = 0.0;
+    let mut last_done = ctl.done.load(Ordering::Relaxed);
+    let mut last = Instant::now();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(1500));
+        if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let done = ctl.done.load(Ordering::Relaxed);
+        if done >= ctl.total.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64().max(0.001);
+        let rate = done.saturating_sub(last_done) as f64 / dt;
+        last = now;
+        last_done = done;
+
+        let active = ctl.active.load(Ordering::Relaxed);
+        let (next, next_best) = grow_active(active, max_conns, rate, best);
+        if next != active {
+            ctl.active.store(next, Ordering::Relaxed);
+            emit(ctl, app, id, "running", "");
+        }
+        best = next_best;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     app: &AppHandle,
@@ -662,9 +744,11 @@ fn worker(
     url: &str,
     dest: &Path,
     total: u64,
+    chunk: u64,
     chunks: u32,
     next: &AtomicU64,
     done_set: &Arc<Mutex<Vec<u32>>>,
+    my: u32,
 ) {
     let mut file = match OpenOptions::new().write(true).open(dest) {
         Ok(f) => f,
@@ -680,6 +764,18 @@ fn worker(
         if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
             return;
         }
+
+        // 智能模式下超出当前名额的线程在此等待；分片被取完就直接退出
+        while my >= ctl.active.load(Ordering::Relaxed) {
+            if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if next.load(Ordering::Relaxed) >= chunks as u64 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
         let index = next.fetch_add(1, Ordering::Relaxed);
         if index >= chunks as u64 {
             return;
@@ -691,7 +787,7 @@ fn worker(
             continue;
         }
 
-        let (start, end) = range_of(index, CHUNK, total);
+        let (start, end) = range_of(index, chunk, total);
         ctl.mark_chunk(index, 1);
         emit(ctl, app, id, "running", "");
 
@@ -720,14 +816,13 @@ fn worker(
                         g.push(index);
                     }
                     let list = done_set.lock().map(|g| g.clone()).unwrap_or_default();
-                    save_meta(dest, url, total, &list);
+                    save_meta(dest, url, total, chunk, &list);
                 } else {
                     ctl.mark_chunk(index, 0);
                 }
             }
             Err(e) => {
                 ctl.mark_chunk(index, 0);
-                // 暂停 / 取消导致的中断不算失败
                 if ctl.pause.load(Ordering::Relaxed) || ctl.cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -785,6 +880,7 @@ fn dl_start(
     conns: Option<u32>,
     resume_path: Option<String>,
     classify: Option<bool>,
+    smart: Option<bool>,
 ) -> Result<String, String> {
     let base = if dir.trim().is_empty() {
         downloads_dir()
@@ -819,10 +915,11 @@ fn dl_start(
     let dest2 = dest.clone();
     let total = probe.size;
     let ranges = probe.ranges;
-    let workers = conns.unwrap_or(8);
+    let workers = conns.unwrap_or(8).clamp(1, MAX_CONNS);
+    let smart_mode = smart.unwrap_or(true);
 
     std::thread::spawn(move || {
-        run_task(app2, ctl, limiter, id2, url2, dest2, total, ranges, workers);
+        run_task(app2, ctl, limiter, id2, url2, dest2, total, ranges, workers, smart_mode);
     });
 
     Ok(dest.to_string_lossy().to_string())
@@ -970,14 +1067,30 @@ mod tests {
 
     #[test]
     fn plans_chunks() {
-        assert_eq!(chunk_count(0, CHUNK), 1);
-        assert_eq!(chunk_count(CHUNK, CHUNK), 1);
-        assert_eq!(chunk_count(CHUNK + 1, CHUNK), 2);
-        assert_eq!(range_of(0, CHUNK, CHUNK * 3), (0, CHUNK - 1));
-        assert_eq!(range_of(2, CHUNK, CHUNK * 3), (CHUNK * 2, CHUNK * 3 - 1));
+        let chunk = 1024u64;
+        assert_eq!(chunk_count(0, chunk), 1);
+        assert_eq!(chunk_count(chunk, chunk), 1);
+        assert_eq!(chunk_count(chunk + 1, chunk), 2);
+        assert_eq!(range_of(0, chunk, chunk * 3), (0, chunk - 1));
+        assert_eq!(range_of(2, chunk, chunk * 3), (chunk * 2, chunk * 3 - 1));
         // 最后一片不足整块
-        let (s, e) = range_of(1, CHUNK, CHUNK + 10);
-        assert_eq!((s, e), (CHUNK, CHUNK + 9));
+        let (s, e) = range_of(1, chunk, chunk + 10);
+        assert_eq!((s, e), (chunk, chunk + 9));
+    }
+
+    #[test]
+    fn adapts_chunk_size() {
+        // 大文件 + 128 连：每片封顶 16 MB
+        assert_eq!(chunk_size_for(8 * 1024 * 1024 * 1024, 128), MAX_CHUNK);
+        // 小文件：不低于 256 KB
+        assert_eq!(chunk_size_for(2 * 1024 * 1024, 128), MIN_CHUNK);
+        // 中等文件按「每连接 4 片」切（未触到上限时）
+        let total = 256u64 * 1024 * 1024;
+        let chunk = chunk_size_for(total, 8);
+        assert_eq!(chunk, total / 32);
+        assert!(chunk_count(total, chunk) <= 128, "分片数应受并发上限约束");
+        // 0 字节不 panic
+        assert_eq!(chunk_size_for(0, 8), MIN_CHUNK);
     }
 
     #[test]
@@ -1135,5 +1248,24 @@ mod tests {
         }
         let elapsed = start.elapsed().as_secs_f64();
         assert!(elapsed >= 0.5, "限速未生效，用时 {elapsed:.2}s");
+    }
+
+    #[test]
+    fn grows_connections_only_when_it_pays() {
+        // 第一窗口只记基线
+        let (a, best) = grow_active(4, 128, 100.0, 0.0);
+        assert_eq!((a, best), (4, 100.0));
+        // 涨了 30%：翻倍
+        let (a, best) = grow_active(4, 128, 130.0, 100.0);
+        assert_eq!((a, best), (8, 130.0));
+        // 只涨 7%：停在拐点
+        let (a, best) = grow_active(8, 128, 139.0, 130.0);
+        assert_eq!((a, best), (8, 139.0));
+        // 到顶了不再加
+        let (a, _) = grow_active(128, 128, 9999.0, 1.0);
+        assert_eq!(a, 128);
+        // 速度下降也不缩（避免抖动）
+        let (a, _) = grow_active(16, 128, 10.0, 500.0);
+        assert_eq!(a, 16);
     }
 }

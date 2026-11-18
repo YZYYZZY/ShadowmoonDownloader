@@ -21,6 +21,7 @@ const DOWNLOADER_EN: Dict = {
   "开始下载": "Start",
   "从剪贴板粘贴": "Paste from clipboard",
   "粘贴失败": "Clipboard read failed",
+  "执行失败：{msg}": "Failed: {msg}",
   "请先粘贴链接": "Paste a link first",
   "只看 http / https 链接": "Only http / https links are accepted",
   "清空输入": "Clear",
@@ -91,6 +92,13 @@ const DOWNLOADER_EN: Dict = {
   "图片": "Images",
   "其他": "Other",
   "{n} 连接": "{n} conns",
+  "连接策略": "Threads",
+  "智能": "Smart",
+  "固定": "Fixed",
+  "上限": "Max",
+  "连接": "conns",
+  "线程": "Threads",
+  "/片": "/chunk",
   "段": "segments",
   // v0.2 任务管理与分类
 };
