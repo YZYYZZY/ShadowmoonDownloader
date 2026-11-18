@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { readText as readClipboard } from "@tauri-apps/plugin-clipboard-manager";
 import { PreferenceControls, useI18n } from "./lib/i18n";
 import { fmtSize, isShell } from "./lib/format";
 import { CloseIcon, FolderOpenIcon, MaxIcon, MinIcon } from "./components/icons";
 
 type Status = "queued" | "resolving" | "running" | "paused" | "done" | "failed" | "canceled";
+type Category = "video" | "music" | "doc" | "archive" | "app" | "image" | "other";
+type Filter = "all" | "active" | "done" | Category;
 
 interface Task {
   id: string;
@@ -19,6 +22,7 @@ interface Task {
   conns: number;
   status: Status;
   message: string;
+  category: Category;
 }
 
 interface Progress {
@@ -32,33 +36,65 @@ interface Progress {
 }
 
 type Toast = { kind: "ok" | "bad"; text: string } | null;
+type AfterDone = "none" | "open" | "folder";
 
 const DIR_KEY = "shadowmoon.downloader.dir";
 const CONN_KEY = "shadowmoon.downloader.conns";
+const OPT_KEY = "shadowmoon.downloader.opts";
+const MAX_RETRY = 2;
+
+const LIMITS = [0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024];
+
+const CATS: Category[] = ["video", "music", "doc", "archive", "app", "image", "other"];
+
+const CAT_ZH: Record<Category, string> = {
+  video: "视频",
+  music: "音乐",
+  doc: "文档",
+  archive: "压缩包",
+  app: "程序",
+  image: "图片",
+  other: "其他",
+};
+
+/** 与后端 category_of 保持一致（后端决定落盘目录，前端只做展示与筛选）。 */
+function categoryOf(name: string): Category {
+  const ext = (name.split(".").pop() ?? "").toLowerCase();
+  if (["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v", "rmvb"].includes(ext)) return "video";
+  if (["mp3", "flac", "wav", "aac", "m4a", "ogg", "opus"].includes(ext)) return "music";
+  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "epub", "csv"].includes(ext)) return "doc";
+  if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2", "iso"].includes(ext)) return "archive";
+  if (["exe", "msi", "apk", "dmg", "pkg", "deb", "rpm"].includes(ext)) return "app";
+  if (["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif"].includes(ext)) return "image";
+  return "other";
+}
+
 const DEMO_TASKS: Task[] = [
   {
     id: "demo-1",
     url: "https://mirrors.example.com/ubuntu-24.04.iso",
     name: "ubuntu-24.04.iso",
-    dest: "C:/Users/ASUS/Downloads/Shadowmoon/ubuntu-24.04.iso",
+    dest: "C:/Users/ASUS/Downloads/Shadowmoon/archive/ubuntu-24.04.iso",
     done: 1_842_000_000,
     total: 5_368_709_120,
     speed: 12_400_000,
     conns: 8,
     status: "running",
     message: "",
+    category: "archive",
   },
   {
     id: "demo-2",
     url: "https://cdn.example.com/纪录片·山海 第01集.mp4",
     name: "纪录片·山海 第01集.mp4",
-    dest: "C:/Users/ASUS/Downloads/Shadowmoon/纪录片·山海 第01集.mp4",
+    dest: "C:/Users/ASUS/Downloads/Shadowmoon/video/纪录片·山海 第01集.mp4",
     done: 486_000_000,
     total: 486_000_000,
     speed: 0,
     conns: 8,
     status: "done",
     message: "",
+    category: "video",
   },
 ];
 
@@ -75,18 +111,25 @@ function fmtLeft(done: number, total: number, speed: number): string {
   return `${Math.floor(left / 3600)}h ${Math.round((left % 3600) / 60)}m`;
 }
 
-function loadNum(key: string, fallback: number): number {
+function loadOpts(): { maxActive: number; limit: number; classify: boolean; capture: boolean; after: AfterDone } {
   try {
-    const raw = Number(localStorage.getItem(key));
-    return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+    const raw = JSON.parse(localStorage.getItem(OPT_KEY) ?? "{}");
+    return {
+      maxActive: Number(raw.maxActive) > 0 ? Number(raw.maxActive) : 3,
+      limit: Number(raw.limit) > 0 ? Number(raw.limit) : 0,
+      classify: raw.classify !== false,
+      capture: raw.capture === true,
+      after: raw.after === "open" || raw.after === "folder" ? raw.after : "none",
+    };
   } catch {
-    return fallback;
+    return { maxActive: 3, limit: 0, classify: true, capture: false, after: "none" };
   }
 }
 
 export default function App() {
   const { t, td } = useI18n();
   const demo = !isShell();
+  const boot = useMemo(loadOpts, []);
 
   const [input, setInput] = useState("");
   const [tasks, setTasks] = useState<Task[]>(() => (isShell() ? [] : DEMO_TASKS));
@@ -97,10 +140,30 @@ export default function App() {
       return "";
     }
   });
-  const [conns, setConns] = useState(() => loadNum(CONN_KEY, 8));
+  const [conns, setConns] = useState(() => {
+    try {
+      const n = Number(localStorage.getItem(CONN_KEY));
+      return n > 0 ? n : 8;
+    } catch {
+      return 8;
+    }
+  });
+  const [maxActive, setMaxActive] = useState(boot.maxActive);
+  const [limit, setLimit] = useState(boot.limit);
+  const [classify, setClassify] = useState(boot.classify);
+  const [capture, setCapture] = useState(boot.capture);
+  const [after, setAfter] = useState<AfterDone>(boot.after);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [captured, setCaptured] = useState("");
   const [defaultDir, setDefaultDir] = useState("");
   const [toast, setToast] = useState<Toast>(null);
+
   const seq = useRef(0);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+  const retryRef = useRef<Record<string, number>>({});
+  const seenRef = useRef<Set<string>>(new Set());
+  const startingRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!toast) return;
@@ -110,42 +173,69 @@ export default function App() {
 
   const notify = useCallback((kind: "ok" | "bad", text: string) => setToast({ kind, text }), []);
 
+  /* ---------- 偏好持久化 ---------- */
+  useEffect(() => {
+    try {
+      localStorage.setItem(OPT_KEY, JSON.stringify({ maxActive, limit, classify, capture, after }));
+    } catch {
+      /* 忽略 */
+    }
+  }, [maxActive, limit, classify, capture, after]);
+
   useEffect(() => {
     if (!isShell()) return;
     void invoke<string>("default_dir").then(setDefaultDir).catch(() => undefined);
+    void invoke("dl_set_limit", { bps: boot.limit }).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* 进度事件 */
+  useEffect(() => {
+    if (!isShell()) return;
+    void invoke("dl_set_limit", { bps: limit }).catch(() => undefined);
+  }, [limit]);
+
+  /* ---------- 进度事件 ---------- */
   useEffect(() => {
     if (!isShell()) return;
     let off: (() => void) | undefined;
     listen<Progress>("dl:progress", (e) => {
       const p = e.payload;
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.id === p.id
-            ? {
-                ...t,
-                done: p.done,
-                total: p.total || t.total,
-                speed: p.status === "running" ? p.speed : 0,
-                conns: p.conns || t.conns,
-                status: p.status as Status,
-                message: p.message,
-              }
-            : t
-        )
-      );
+      const patch = (x: Task): Task =>
+        x.id === p.id
+          ? {
+              ...x,
+              done: p.done,
+              total: p.total || x.total,
+              speed: p.status === "running" ? p.speed : 0,
+              conns: p.conns || x.conns,
+              status: p.status as Status,
+              message: p.message,
+            }
+          : x;
+      setTasks((prev) => prev.map(patch));
+
+      if (p.status === "done") {
+        retryRef.current[p.id] = 0;
+        const task = tasksRef.current.find((x) => x.id === p.id);
+        if (task && after !== "none") {
+          void invoke(after === "open" ? "open_path" : "reveal_path", {
+            path: task.dest,
+          }).catch(() => undefined);
+        }
+      }
     })
       .then((fn) => {
         off = fn;
       })
       .catch(() => undefined);
     return () => off?.();
-  }, []);
+  }, [after]);
 
+  /* ---------- 启动任务 ---------- */
   const startTask = useCallback(
     async (id: string, url: string, resumePath?: string) => {
+      if (startingRef.current.has(id)) return;
+      startingRef.current.add(id);
       try {
         const dest = await invoke<string>("dl_start", {
           id,
@@ -153,30 +243,94 @@ export default function App() {
           dir,
           conns,
           resumePath: resumePath ?? null,
+          classify,
         });
         setTasks((prev) =>
           prev.map((x) =>
-            x.id === id
-              ? { ...x, dest, status: x.status === "resolving" ? "running" : x.status }
-              : x
+            x.id === id ? { ...x, dest, status: x.status === "resolving" ? "running" : x.status } : x
           )
         );
       } catch (e) {
+        const msg = td(String(e));
         setTasks((prev) =>
-          prev.map((x) =>
-            x.id === id ? { ...x, status: "failed", speed: 0, message: td(String(e)) } : x
-          )
+          prev.map((x) => (x.id === id ? { ...x, status: "failed", speed: 0, message: msg } : x))
         );
+      } finally {
+        startingRef.current.delete(id);
       }
     },
-    [conns, dir, td]
+    [classify, conns, dir, td]
   );
 
-  const addAll = useCallback(() => {
-    if (demo) {
-      notify("bad", t("预览模式：下载需要桌面外壳"));
-      return;
-    }
+  /* ---------- 队列：活动数未满就放行排队的任务 ---------- */
+  useEffect(() => {
+    if (demo) return;
+    const active = tasks.filter((x) => x.status === "running" || x.status === "resolving").length;
+    if (active >= maxActive) return;
+    const next = tasks.find((x) => x.status === "queued");
+    if (!next) return;
+    setTasks((prev) => prev.map((x) => (x.id === next.id ? { ...x, status: "resolving" } : x)));
+    void startTask(next.id, next.url);
+  }, [tasks, maxActive, demo, startTask]);
+
+  /* ---------- 失败自动重试 ---------- */
+  useEffect(() => {
+    if (demo) return;
+    const failed = tasks.find((x) => x.status === "failed" && (retryRef.current[x.id] ?? 0) < MAX_RETRY);
+    if (!failed) return;
+    retryRef.current[failed.id] = (retryRef.current[failed.id] ?? 0) + 1;
+    const timer = window.setTimeout(() => {
+      setTasks((prev) =>
+        prev.map((x) => (x.id === failed.id ? { ...x, status: "resolving", message: "" } : x))
+      );
+      void startTask(failed.id, failed.url, failed.dest || undefined);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [tasks, demo, startTask]);
+
+  /* ---------- 添加任务 ---------- */
+  const enqueue = useCallback(
+    (urls: string[]) => {
+      if (demo) {
+        notify("bad", t("预览模式：下载需要桌面外壳"));
+        return;
+      }
+      if (urls.length === 0) return;
+      const active = tasksRef.current.filter((x) => x.status === "running" || x.status === "resolving").length;
+      let slots = Math.max(0, maxActive - active);
+      const added: Task[] = [];
+      for (const url of urls) {
+        const id = `t${Date.now()}-${++seq.current}`;
+        const raw = url.split("/").pop()?.split("?")[0] ?? url;
+        let name = raw;
+        try {
+          name = decodeURIComponent(raw);
+        } catch {
+          /* 保留原样 */
+        }
+        const runnable = slots > 0;
+        if (runnable) slots -= 1;
+        added.push({
+          id,
+          url,
+          name: name || url,
+          dest: "",
+          done: 0,
+          total: 0,
+          speed: 0,
+          conns,
+          status: runnable ? "resolving" : "queued",
+          message: "",
+          category: categoryOf(name || url),
+        });
+      }
+      setTasks((prev) => [...added, ...prev]);
+      added.filter((x) => x.status === "resolving").forEach((x) => void startTask(x.id, x.url));
+    },
+    [conns, demo, maxActive, notify, startTask, t]
+  );
+
+  const addFromInput = useCallback(() => {
     const urls = input
       .split(/[\s\n]+/)
       .map((u) => u.trim())
@@ -186,31 +340,12 @@ export default function App() {
       return;
     }
     setInput("");
-    for (const url of urls) {
-      const id = `t${Date.now()}-${++seq.current}`;
-      const name = decodeURIComponent(url.split("/").pop()?.split("?")[0] ?? url);
-      setTasks((prev) => [
-        ...prev,
-        {
-          id,
-          url,
-          name: name || url,
-          dest: "",
-          done: 0,
-          total: 0,
-          speed: 0,
-          conns,
-          status: "resolving",
-          message: "",
-        },
-      ]);
-      void startTask(id, url);
-    }
-  }, [conns, demo, input, notify, startTask, t]);
+    enqueue(urls);
+  }, [enqueue, input, notify, t]);
 
   const pasteClipboard = useCallback(async () => {
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await readClipboard();
       if (!text.trim()) {
         notify("bad", t("请先粘贴链接"));
         return;
@@ -220,6 +355,86 @@ export default function App() {
       notify("bad", t("粘贴失败"));
     }
   }, [notify, t]);
+
+  const importFile = useCallback(async () => {
+    if (!isShell()) {
+      notify("bad", t("预览模式：下载需要桌面外壳"));
+      return;
+    }
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: t("从文件导入链接"),
+        filters: [{ name: "Links", extensions: ["txt", "list", "csv"] }],
+      });
+      if (typeof picked !== "string") return;
+      const urls = await invoke<string[]>("read_links", { path: picked });
+      if (urls.length === 0) {
+        notify("bad", t("文件里没有可用链接"));
+        return;
+      }
+      enqueue(urls);
+      notify("ok", t("导入 {n} 个链接", { n: urls.length }));
+    } catch (e) {
+      notify("bad", t("执行失败：{msg}", { msg: td(String(e)) }));
+    }
+  }, [demo, enqueue, notify, t, td]);
+
+  /* ---------- 剪贴板自动捕获 ---------- */
+  useEffect(() => {
+    if (!isShell() || !capture) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const text = (await readClipboard()).trim();
+        if (!/^https?:\/\/\S+$/.test(text)) return;
+        if (seenRef.current.has(text)) return;
+        seenRef.current.add(text);
+        if (tasksRef.current.some((x) => x.url === text && x.status !== "canceled")) return;
+        setCaptured(text);
+      } catch {
+        /* 剪贴板为空或无权限 */
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [capture]);
+
+  /* ---------- 操作 ---------- */
+  const pause = useCallback((id: string) => {
+    void invoke("dl_pause", { id });
+    setTasks((prev) => prev.map((x) => (x.id === id ? { ...x, status: "paused", speed: 0 } : x)));
+  }, []);
+
+  const cancel = useCallback((id: string) => {
+    void invoke("dl_cancel", { id });
+  }, []);
+
+  const remove = useCallback((id: string) => {
+    void invoke("dl_forget", { id });
+    setTasks((prev) => prev.filter((x) => x.id !== id));
+  }, []);
+
+  const resume = useCallback(
+    (task: Task) => {
+      retryRef.current[task.id] = 0;
+      setTasks((prev) => prev.map((x) => (x.id === task.id ? { ...x, status: "resolving", message: "" } : x)));
+      void startTask(task.id, task.url, task.dest || undefined);
+    },
+    [startTask]
+  );
+
+  const open = useCallback((path: string, reveal: boolean) => {
+    if (!path) return;
+    void invoke(reveal ? "reveal_path" : "open_path", { path }).catch(() => undefined);
+  }, []);
+
+  const clearFinished = useCallback(() => {
+    setTasks((prev) => {
+      prev.filter((x) => x.status === "done" || x.status === "canceled").forEach((x) => {
+        void invoke("dl_forget", { id: x.id });
+      });
+      return prev.filter((x) => x.status !== "done" && x.status !== "canceled");
+    });
+  }, []);
 
   const pickDir = useCallback(async () => {
     if (!isShell()) return;
@@ -237,55 +452,6 @@ export default function App() {
     }
   }, [t]);
 
-  const setConnections = useCallback((n: number) => {
-    setConns(n);
-    try {
-      localStorage.setItem(CONN_KEY, String(n));
-    } catch {
-      /* 忽略 */
-    }
-  }, []);
-
-  const pause = useCallback((id: string) => {
-    void invoke("dl_pause", { id });
-    setTasks((prev) => prev.map((x) => (x.id === id ? { ...x, status: "paused", speed: 0 } : x)));
-  }, []);
-
-  const cancel = useCallback((id: string) => {
-    void invoke("dl_cancel", { id });
-  }, []);
-
-  const remove = useCallback((id: string) => {
-    void invoke("dl_forget", { id });
-    setTasks((prev) => prev.filter((x) => x.id !== id));
-  }, []);
-
-  const resume = useCallback(
-    (task: Task) => {
-      setTasks((prev) =>
-        prev.map((x) => (x.id === task.id ? { ...x, status: "running", message: "" } : x))
-      );
-      void startTask(task.id, task.url, task.dest || undefined);
-    },
-    [startTask]
-  );
-
-  const open = useCallback(
-    (path: string, reveal: boolean) => {
-      if (!path) return;
-      void invoke(reveal ? "reveal_path" : "open_path", { path }).catch(() => undefined);
-    },
-    []
-  );
-
-  const clearFinished = useCallback(() => {
-    setTasks((prev) => {
-      const drop = prev.filter((x) => x.status === "done" || x.status === "canceled");
-      drop.forEach((x) => void invoke("dl_forget", { id: x.id }));
-      return prev.filter((x) => x.status !== "done" && x.status !== "canceled");
-    });
-  }, []);
-
   const winAction = useCallback(
     async (action: "minimize" | "maximize" | "close") => {
       if (!isShell()) return;
@@ -300,14 +466,33 @@ export default function App() {
     [notify, t, td]
   );
 
+  /* ---------- 派生数据 ---------- */
   const running = tasks.filter((x) => x.status === "running" || x.status === "resolving");
   const totalSpeed = running.reduce((sum, x) => sum + x.speed, 0);
-  const active = tasks.filter((x) => x.status !== "done" && x.status !== "canceled").length;
+  const counts = useMemo(() => {
+    const map: Record<string, number> = { all: tasks.length, active: 0, done: 0 };
+    for (const c of CATS) map[c] = 0;
+    for (const x of tasks) {
+      map[x.category] += 1;
+      if (x.status === "running" || x.status === "resolving" || x.status === "queued" || x.status === "paused") {
+        map.active += 1;
+      }
+      if (x.status === "done") map.done += 1;
+    }
+    return map;
+  }, [tasks]);
 
-  const dirLabel = useMemo(() => {
-    if (dir) return dir;
-    return defaultDir || t("默认下载目录");
-  }, [defaultDir, dir, t]);
+  const visible = tasks.filter((x) => {
+    if (filter === "all") return true;
+    if (filter === "active") {
+      return x.status === "running" || x.status === "resolving" || x.status === "queued" || x.status === "paused";
+    }
+    if (filter === "done") return x.status === "done";
+    return x.category === filter;
+  });
+
+  const dirLabel = dir || defaultDir || t("默认下载目录");
+  const catLabel = (c: Category) => t(CAT_ZH[c]);
 
   const statusText = (s: Status) => {
     switch (s) {
@@ -328,6 +513,13 @@ export default function App() {
     }
   };
 
+  const sideItem = (key: Filter, label: string) => (
+    <button className={`side-item${filter === key ? " on" : ""}`} onClick={() => setFilter(key)}>
+      <span className="side-label">{label}</span>
+      <span className="side-count mono">{counts[key] ?? 0}</span>
+    </button>
+  );
+
   return (
     <div className="app">
       <header className="topbar">
@@ -343,120 +535,207 @@ export default function App() {
         </div>
       </header>
 
-      <section className="input-pane">
-        <textarea
-          className="url-input mono"
-          value={input}
-          spellCheck={false}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              addAll();
-            }
-          }}
-          placeholder={t("粘贴下载链接，一行一个")}
-        />
-        <div className="input-side">
-          <button className="btn primary" onClick={addAll}>{t("开始下载")}</button>
-          <button className="btn" onClick={() => void pasteClipboard()}>{t("从剪贴板粘贴")}</button>
-          {input && (
-            <button className="link" onClick={() => setInput("")}>{t("清空输入")}</button>
-          )}
-          <div className="conns">
-            <span className="label">{t("并发连接")}</span>
-            <input
-              type="range"
-              min={1}
-              max={16}
-              step={1}
-              value={conns}
-              onChange={(e) => setConnections(Number(e.target.value))}
+      <div className="main">
+        <aside className="side">
+          {sideItem("all", t("全部"))}
+          {sideItem("active", t("下载中"))}
+          {sideItem("done", t("已完成"))}
+          <div className="side-sep" />
+          <div className="side-title">{t("分类")}</div>
+          {CATS.map((c) => sideItem(c, catLabel(c)))}
+        </aside>
+
+        <section className="content">
+          <div className="toolbar">
+            <textarea
+              className="url-input mono"
+              value={input}
+              spellCheck={false}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  addFromInput();
+                }
+              }}
+              placeholder={t("粘贴下载链接，一行一个")}
             />
-            <b className="mono">{conns}</b>
+            <div className="toolbar-side">
+              <button className="btn primary" onClick={addFromInput}>{t("开始下载")}</button>
+              <div className="btn-row">
+                <button className="btn" onClick={() => void pasteClipboard()}>{t("粘贴")}</button>
+                <button className="btn" onClick={() => void importFile()}>{t("导入文件")}</button>
+              </div>
+              <div className="conns">
+                <span className="label">{t("连接数")}</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={16}
+                  step={1}
+                  value={conns}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    setConns(n);
+                    try {
+                      localStorage.setItem(CONN_KEY, String(n));
+                    } catch {
+                      /* 忽略 */
+                    }
+                  }}
+                />
+                <b className="mono">{conns}</b>
+              </div>
+            </div>
           </div>
-        </div>
-      </section>
 
-      <section className="list">
-        <div className="list-head">
-          <span className="label">{t("队列")}</span>
-          <span className="mono n">{t("{n} 个任务", { n: tasks.length })}</span>
-          <div className="spacer" />
-          <button className="link" onClick={clearFinished}>{t("清空已完成")}</button>
-        </div>
+          <div className="options">
+            <label className="opt">
+              <span className="label">{t("全局限速")}</span>
+              <select
+                className="sel"
+                value={limit}
+                onChange={(e) => setLimit(Number(e.target.value))}
+              >
+                {LIMITS.map((v) => (
+                  <option key={v} value={v}>
+                    {v === 0 ? t("不限") : fmtSpeed(v)}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-        {tasks.length === 0 ? (
-          <div className="empty">
-            <div className="empty-ico"><FolderOpenIcon /></div>
-            <div className="dz-title">{t("没有任务")}</div>
-            <div className="dz-sub">{t("把链接粘到上面就能开始")}</div>
+            <label className="opt">
+              <span className="label">{t("同时下载")}</span>
+              <select
+                className="sel"
+                value={maxActive}
+                onChange={(e) => setMaxActive(Number(e.target.value))}
+              >
+                {[1, 2, 3, 4, 5].map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="opt">
+              <span className="label">{t("完成后")}</span>
+              <select className="sel" value={after} onChange={(e) => setAfter(e.target.value as AfterDone)}>
+                <option value="none">{t("不处理")}</option>
+                <option value="open">{t("打开文件")}</option>
+                <option value="folder">{t("打开目录")}</option>
+              </select>
+            </label>
+
+            <label className="check">
+              <input type="checkbox" checked={classify} onChange={(e) => setClassify(e.target.checked)} />
+              <span>{t("按类型分目录")}</span>
+            </label>
+
+            <label className="check">
+              <input type="checkbox" checked={capture} onChange={(e) => setCapture(e.target.checked)} />
+              <span>{t("监视剪贴板")}</span>
+            </label>
+
+            <div className="spacer" />
+            <button className="link" onClick={clearFinished}>{t("清空已完成")}</button>
           </div>
-        ) : (
-          <div className="tasks">
-            {tasks.map((x) => {
-              const pct = x.total > 0 ? Math.min(100, (x.done / x.total) * 100) : 0;
-              const indet = x.total <= 0 && x.status === "running";
-              return (
-                <div key={x.id} className={`task ${x.status}`}>
-                  <div className="task-main">
-                    <div className="task-title" title={x.url}>{x.name}</div>
-                    <div className="task-url mono" title={x.url}>{x.url}</div>
-                  </div>
 
-                  <div className="task-meta mono">
-                    <span className={`badge ${x.status}`}>{statusText(x.status)}</span>
-                    <span className="size">
-                      {fmtSize(x.done)}
-                      {x.total > 0 ? ` / ${fmtSize(x.total)}` : ""}
-                    </span>
-                    <span className="speed">{fmtSpeed(x.speed)}</span>
-                    <span className="left">
-                      {x.status === "running" && x.total > 0
-                        ? t("剩余 {time}", { time: fmtLeft(x.done, x.total, x.speed) })
-                        : ""}
-                    </span>
-                  </div>
+          {captured && (
+            <div className="capture-bar">
+              <span className="cap-tag">{t("捕获链接")}</span>
+              <span className="cap-url mono" title={captured}>{captured}</span>
+              <button
+                className="mini gold"
+                onClick={() => {
+                  enqueue([captured]);
+                  setCaptured("");
+                }}
+              >
+                {t("下载")}
+              </button>
+              <button className="mini" onClick={() => setCaptured("")}>{t("忽略")}</button>
+            </div>
+          )}
 
-                  <div className="task-actions">
-                    {(x.status === "running" || x.status === "resolving") && (
-                      <button className="mini" onClick={() => pause(x.id)}>{t("暂停")}</button>
-                    )}
-                    {(x.status === "paused" || x.status === "failed") && (
-                      <button className="mini gold" onClick={() => resume(x)}>{x.status === "failed" ? t("重试") : t("继续")}</button>
-                    )}
-                    {x.status === "done" && (
-                      <>
-                        <button className="mini gold" onClick={() => open(x.dest, false)}>{t("打开文件")}</button>
-                        <button className="mini" onClick={() => open(x.dest, true)}>{t("在资源管理器中显示")}</button>
-                      </>
-                    )}
-                    {(x.status === "running" || x.status === "paused" || x.status === "resolving") && (
-                      <button className="mini danger" onClick={() => cancel(x.id)}>{t("取消")}</button>
-                    )}
-                    {(x.status === "done" || x.status === "canceled" || x.status === "failed") && (
-                      <button className="mini" onClick={() => remove(x.id)}>{t("移除")}</button>
-                    )}
-                  </div>
+          <div className="list">
+            {visible.length === 0 ? (
+              <div className="empty">
+                <div className="empty-ico"><FolderOpenIcon /></div>
+                <div className="dz-title">{t("没有任务")}</div>
+                <div className="dz-sub">{t("把链接粘到上面就能开始")}</div>
+              </div>
+            ) : (
+              visible.map((x) => {
+                const pct = x.total > 0 ? Math.min(100, (x.done / x.total) * 100) : 0;
+                const indet = x.total <= 0 && x.status === "running";
+                return (
+                  <div key={x.id} className={`task ${x.status}`}>
+                    <div className="task-main">
+                      <div className="task-title" title={x.url}>{x.name}</div>
+                      <div className="task-url mono" title={x.url}>{x.url}</div>
+                    </div>
 
-                  <div className={`bar${indet ? " indet" : ""}`}>
-                    <i style={indet ? undefined : { width: `${pct}%` }} />
-                  </div>
+                    <div className="task-actions">
+                      {(x.status === "running" || x.status === "resolving") && (
+                        <button className="mini" onClick={() => pause(x.id)}>{t("暂停")}</button>
+                      )}
+                      {(x.status === "paused" || x.status === "failed" || x.status === "queued") && (
+                        <button className="mini gold" onClick={() => resume(x)}>
+                          {x.status === "failed" ? t("重试") : x.status === "queued" ? t("开始") : t("继续")}
+                        </button>
+                      )}
+                      {x.status === "done" && (
+                        <>
+                          <button className="mini gold" onClick={() => open(x.dest, false)}>{t("打开文件")}</button>
+                          <button className="mini" onClick={() => open(x.dest, true)}>{t("在资源管理器中显示")}</button>
+                        </>
+                      )}
+                      {(x.status === "running" || x.status === "paused" || x.status === "resolving" || x.status === "queued") && (
+                        <button className="mini danger" onClick={() => cancel(x.id)}>{t("取消")}</button>
+                      )}
+                      {(x.status === "done" || x.status === "canceled" || x.status === "failed") && (
+                        <button className="mini" onClick={() => remove(x.id)}>{t("移除")}</button>
+                      )}
+                    </div>
 
-                  <div className="task-foot mono">
-                    <span>{x.conns > 1 ? `${x.conns} × ` : ""}{x.total > 0 ? `${pct.toFixed(0)}%` : ""}</span>
-                    {x.message && <span className="err" title={x.message}>{x.message}</span>}
+                    <div className="task-meta mono">
+                      <span className={`badge ${x.status}`}>{statusText(x.status)}</span>
+                      <span className="cat">{catLabel(x.category)}</span>
+                      <span className="size">
+                        {fmtSize(x.done)}{x.total > 0 ? ` / ${fmtSize(x.total)}` : ""}
+                      </span>
+                      <span className="speed">{fmtSpeed(x.speed)}</span>
+                      <span className="left">
+                        {x.status === "running" && x.total > 0
+                          ? t("剩余 {time}", { time: fmtLeft(x.done, x.total, x.speed) })
+                          : ""}
+                      </span>
+                    </div>
+
+                    <div className={`bar${indet ? " indet" : ""}`}>
+                      <i style={indet ? undefined : { width: `${pct}%` }} />
+                    </div>
+
+                    <div className="task-foot mono">
+                      <span>{x.conns > 1 ? `${x.conns} × ` : ""}{x.total > 0 ? `${pct.toFixed(0)}%` : ""}</span>
+                      {retryRef.current[x.id] > 0 && x.status !== "done" && (
+                        <span className="retry">{t("重试 {n}/{max}", { n: retryRef.current[x.id], max: MAX_RETRY })}</span>
+                      )}
+                      {x.message && <span className="err" title={x.message}>{x.message}</span>}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
-        )}
-      </section>
+        </section>
+      </div>
 
       <footer className="statusbar">
-        <span className="mono">{active > 0 ? t("{n} 个任务", { n: active }) : "—"}</span>
+        <span className="mono">{t("{n} 个任务", { n: counts.active })}</span>
         <span className="mono">{t("总速度")} {fmtSpeed(totalSpeed)}</span>
+        {limit > 0 && <span className="mono">{t("限速 {rate}", { rate: fmtSpeed(limit) })}</span>}
         <div className="spacer" />
         <span className="mono dim">{dirLabel}</span>
       </footer>

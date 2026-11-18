@@ -1,6 +1,6 @@
 [package]
 name = "shadowmoon-downloader"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shadowmoon Downloader"
 authors = ["Shadowmoon"]
 edition = "2021"
@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-window-state = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Windows 下用 native-tls（schannel）：避免 rustls 的 ring 需要本地 C 编译

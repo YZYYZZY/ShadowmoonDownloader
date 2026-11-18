@@ -186,6 +186,8 @@ struct Probe {
     size: u64,
     ranges: bool,
     url: String,
+    /// 按扩展名归类的目录名（video / music / doc / archive / app / image / other）
+    category: String,
 }
 
 fn probe_url(url: &str) -> Result<Probe, String> {
@@ -215,12 +217,72 @@ fn probe_url(url: &str) -> Result<Probe, String> {
         (len, false)
     };
 
+    let name = pick_name(&final_url, cd.as_deref());
     Ok(Probe {
-        name: pick_name(&final_url, cd.as_deref()),
+        category: category_of(&name).to_string(),
+        name,
         size,
         ranges,
         url: final_url,
     })
+}
+
+/// 按扩展名归类，用于自动分目录（IDM 的「分类保存」）。
+fn category_of(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "ts" | "m4v" | "rmvb" => "video",
+        "mp3" | "flac" | "wav" | "aac" | "m4a" | "ogg" | "opus" => "music",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "epub" | "csv" => "doc",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "iso" => "archive",
+        "exe" | "msi" | "apk" | "dmg" | "pkg" | "deb" | "rpm" => "app",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "avif" => "image",
+        _ => "other",
+    }
+}
+
+/// 全局限速器：所有任务共享同一份令牌桶（0 表示不限速）。
+struct Limiter {
+    bps: AtomicU64,
+    tokens: Mutex<(Instant, f64)>,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { bps: AtomicU64::new(0), tokens: Mutex::new((Instant::now(), 0.0)) }
+    }
+}
+
+impl Limiter {
+    fn set(&self, bps: u64) {
+        self.bps.store(bps, Ordering::Relaxed);
+    }
+
+    fn limit(&self) -> u64 {
+        self.bps.load(Ordering::Relaxed)
+    }
+
+    /// 领 n 个字节的配额，不够就睡到够。
+    fn acquire(&self, bytes: u64) {
+        let bps = self.bps.load(Ordering::Relaxed);
+        if bps == 0 || bytes == 0 {
+            return;
+        }
+        let Ok(mut guard) = self.tokens.lock() else { return };
+        let now = Instant::now();
+        let (last, mut tokens) = *guard;
+        // 桶容量 = 1 秒的量，允许短暂突发
+        tokens = (tokens + now.duration_since(last).as_secs_f64() * bps as f64).min(bps as f64);
+        let need = bytes as f64;
+        if tokens < need {
+            let wait = (need - tokens) / bps as f64;
+            std::thread::sleep(Duration::from_secs_f64(wait.min(1.0)));
+            tokens = 0.0;
+        } else {
+            tokens -= need;
+        }
+        *guard = (Instant::now(), tokens);
+    }
 }
 
 #[tauri::command]
@@ -285,9 +347,15 @@ impl Default for Ctl {
     }
 }
 
-#[derive(Default)]
 struct DlState {
     tasks: Mutex<HashMap<String, Arc<Ctl>>>,
+    limiter: Arc<Limiter>,
+}
+
+impl Default for DlState {
+    fn default() -> Self {
+        Self { tasks: Mutex::new(HashMap::new()), limiter: Arc::new(Limiter::default()) }
+    }
 }
 
 fn emit(ctl: &Ctl, app: &AppHandle, id: &str, status: &str, message: &str) {
@@ -396,6 +464,7 @@ fn chunk_count(total: u64, chunk: u64) -> u32 {
 fn run_task(
     app: AppHandle,
     ctl: Arc<Ctl>,
+    limiter: Arc<Limiter>,
     id: String,
     url: String,
     dest: PathBuf,
@@ -442,7 +511,7 @@ fn run_task(
     if !ranges {
         // 服务器不支持 Range：单连接顺序写
         ctl.conns.store(1, Ordering::Relaxed);
-        let result = stream_whole(&app, &ctl, &id, &url, &dest, total);
+        let result = stream_whole(&app, &ctl, &limiter, &id, &url, &dest, total);
         if let Err(e) = result {
             if ctl.cancel.load(Ordering::Relaxed) {
                 let _ = fs::remove_file(&dest);
@@ -477,8 +546,9 @@ fn run_task(
             let dest = dest.clone();
             let next = next.clone();
             let done_set = done_set.clone();
+            let limiter = limiter.clone();
             handles.push(scope.spawn(move || {
-                worker(&app, &ctl, &id, &url, &dest, total, chunks, &next, &done_set);
+                worker(&app, &ctl, &limiter, &id, &url, &dest, total, chunks, &next, &done_set);
             }));
         }
         for h in handles {
@@ -517,6 +587,7 @@ fn run_task(
 fn worker(
     app: &AppHandle,
     ctl: &Arc<Ctl>,
+    limiter: &Limiter,
     id: &str,
     url: &str,
     dest: &Path,
@@ -584,6 +655,7 @@ fn worker(
                     }
                     written += n as u64;
                     ctl.done.fetch_add(n as u64, Ordering::Relaxed);
+                    limiter.acquire(n as u64);
                     emit(ctl, app, id, "running", "");
                 }
                 Err(e) => {
@@ -610,6 +682,7 @@ fn worker(
 fn stream_whole(
     app: &AppHandle,
     ctl: &Arc<Ctl>,
+    limiter: &Limiter,
     id: &str,
     url: &str,
     dest: &Path,
@@ -632,6 +705,7 @@ fn stream_whole(
             Ok(n) => {
                 file.write_all(&buf[..n]).map_err(|e| format!("写入失败：{e}"))?;
                 ctl.done.fetch_add(n as u64, Ordering::Relaxed);
+                limiter.acquire(n as u64);
                 emit(ctl, app, id, "running", "");
             }
             Err(e) => return Err(format!("读取失败：{e}")),
@@ -651,18 +725,27 @@ fn dl_start(
     dir: String,
     conns: Option<u32>,
     resume_path: Option<String>,
+    classify: Option<bool>,
 ) -> Result<String, String> {
-    let folder = if dir.trim().is_empty() {
+    let base = if dir.trim().is_empty() {
         downloads_dir()
     } else {
         PathBuf::from(&dir)
     };
-    fs::create_dir_all(&folder).map_err(|e| format!("目录不可用：{e}"))?;
 
     let probe = probe_url(&url)?;
     let dest = match resume_path {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => unique_file(&folder.join(&probe.name)),
+        _ => {
+            // 分类保存：<目录>/<video|music|doc|…>/
+            let folder = if classify.unwrap_or(true) {
+                base.join(&probe.category)
+            } else {
+                base.clone()
+            };
+            fs::create_dir_all(&folder).map_err(|e| format!("目录不可用：{e}"))?;
+            unique_file(&folder.join(&probe.name))
+        }
     };
 
     let ctl = Arc::new(Ctl::default());
@@ -670,6 +753,7 @@ fn dl_start(
         map.insert(id.clone(), ctl.clone());
     }
 
+    let limiter = state.limiter.clone();
     let app2 = app.clone();
     let id2 = id.clone();
     let url2 = probe.url.clone();
@@ -679,10 +763,38 @@ fn dl_start(
     let workers = conns.unwrap_or(8);
 
     std::thread::spawn(move || {
-        run_task(app2, ctl, id2, url2, dest2, total, ranges, workers);
+        run_task(app2, ctl, limiter, id2, url2, dest2, total, ranges, workers);
     });
 
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// 设置全局限速（字节/秒，0 = 不限）。
+#[tauri::command]
+fn dl_set_limit(state: State<'_, Arc<DlState>>, bps: u64) {
+    state.limiter.set(bps);
+}
+
+#[tauri::command]
+fn dl_limit(state: State<'_, Arc<DlState>>) -> u64 {
+    state.limiter.limit()
+}
+
+/// 从文本文件批量读链接（每行一个，忽略注释与空行）。
+#[tauri::command]
+fn read_links(path: String) -> Result<Vec<String>, String> {
+    let meta = fs::metadata(&path).map_err(|e| format!("无法读取：{e}"))?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err("文件过大".into());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("无法读取：{e}"))?;
+    Ok(text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .map(|l| l.to_string())
+        .collect())
 }
 
 #[tauri::command]
@@ -739,6 +851,7 @@ fn reveal_path(path: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(Arc::new(DlState::default()))
         .invoke_handler(tauri::generate_handler![
@@ -751,6 +864,9 @@ pub fn run() {
             dl_start,
             dl_pause,
             dl_cancel,
+            dl_set_limit,
+            dl_limit,
+            read_links,
             dl_forget,
             default_dir,
             open_path,
