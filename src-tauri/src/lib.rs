@@ -806,8 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn dedupes_target_names() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".test-tmp").join(format!("u-{}", std::process::id()));
+    fn dedupes_target_names() {        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".test-tmp").join(format!("u-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("a.zip");
@@ -815,5 +814,45 @@ mod tests {
         fs::write(&target, b"x").unwrap();
         assert!(unique_file(&target).to_string_lossy().ends_with("a (2).zip"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 起一个只会应答一次的本地 HTTP 服务，验证真实探测链路（连接、Range、头部解析）。
+    #[test]
+    fn probes_real_http_endpoint() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut ranged = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("range:") {
+                    ranged = true;
+                }
+            }
+            if ranged {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\n0",
+                );
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                );
+            }
+        });
+
+        let probe = probe_url(&format!("http://127.0.0.1:{port}/files/x.bin")).unwrap();
+        assert_eq!(probe.size, 10);
+        assert!(probe.ranges, "应识别出服务器支持 Range");
+        assert_eq!(probe.name, "x.bin");
+        let _ = server.join();
     }
 }
