@@ -9,3 +9,6 @@ Thumbs.db
 
 # 单元测试临时目录
 src-tauri/.test-tmp/
+
+# Tauri 生成物
+src-tauri/gen/
